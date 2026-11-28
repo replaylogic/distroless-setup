@@ -26,6 +26,18 @@ const ENV_TEMPLATE = /^\.env\.(?:example|sample|template)$/;
 export const ENV_FILE_CLEANUP =
   "find . -type f -name '.env*' ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -path './node_modules/*' -print -delete";
 
+/**
+ * Run in the build stage of every Node image (plain and Next.js), after install and build: removes
+ * project .npmrc files, which can hold registry tokens, before the runtime stage copies anything.
+ * Next.js .env handling is unaffected. node_modules is left alone.
+ */
+export const NPMRC_CLEANUP = "find . -type f -name '.npmrc' ! -path './node_modules/*' -print -delete";
+
+/** .npmrc files anywhere in the repo outside node_modules and other skipped dirs. */
+export function npmrcFiles(repo: string): string[] {
+  return [...walkFiles(repo, (f) => path.basename(f) === ".npmrc")].map((f) => rel(repo, f)).filter((f) => !f.startsWith(BACKUP_DIR + "/"));
+}
+
 /** .env files (not templates) anywhere in the repo outside node_modules and other skipped dirs. */
 export function envFiles(repo: string): string[] {
   return [...walkFiles(repo, (f) => /^\.env/.test(path.basename(f)) && !ENV_TEMPLATE.test(path.basename(f)))]
@@ -268,6 +280,9 @@ function renderDockerfile(b: Build): string {
       "# At runtime inject the values as environment variables, or mount the file read-only if the app loads it.",
       `RUN ${ENV_FILE_CLEANUP}`,
     ] : []),
+    "# .npmrc may hold registry tokens: the install and build above can use it, then it is deleted so the",
+    "# runtime stage never copies it. It stays in earlier build layers and the cache; prefer a BuildKit secret.",
+    `RUN ${NPMRC_CLEANUP}`,
     "", "",
     "# ---- Stage 2: runtime (distroless: no shell, no package manager) ----",
     `FROM ${b.image}`,
@@ -464,8 +479,9 @@ export const nodeStack: Stack = {
     });
     if (mode === "standalone" || mode === "next-start") notes.push("Next.js writes its cache to `.next/cache` (ISR, image optimisation). With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/app/.next/cache`.");
     if (d["@prisma/client"] && install.pm.pm === "yarn" && !install.pm.berry) notes.push("Yarn 1 re-installs production dependencies with `--ignore-scripts`; check that the generated Prisma client (`node_modules/.prisma`) survives, or run `prisma generate` after it.");
-    if (install.extras.some((e) => e.replace(/\/$/, "") === ".npmrc"))
-      actions.push({ short: "Move .npmrc auth tokens to a BuildKit secret", md: "`.npmrc` is copied into the build stage. If it contains registry tokens, use `RUN --mount=type=secret,id=npmrc,target=/app/.npmrc <install>` and `docker build --secret id=npmrc,src=.npmrc` so tokens never land in a layer." });
+    const npmrc = npmrcFiles(repo);
+    if (npmrc.length)
+      actions.push({ short: "Move .npmrc auth tokens to a BuildKit secret", md: `${code(npmrc)} ${npmrc.length > 1 ? "are" : "is"} available to the install and build, then deleted in the build stage, so ${npmrc.length > 1 ? "they are" : "it is"} not in the final runtime image. ${npmrc.length > 1 ? "They remain" : "It remains"} in earlier build-stage layers, the local build cache and any exported build stage, and a token a build step writes into its output stays there. If it contains registry tokens, use \`RUN --mount=type=secret,id=npmrc,target=/app/.npmrc <install>\` and \`docker build --secret id=npmrc,src=.npmrc\` instead of copying it, so tokens never land in a layer.` });
     if (env.all.length) actions.push({ short: `Set the ${env.all.length} env var(s) the app reads in your deployment`, md: `Set the environment variables the app reads (listed under [Environment variables](#environment-variables)) in your deployment manifests. Keep secrets in a secret store, not in the image.` });
 
     const b: Build = { buildImage, install, build, image, port, mode, entry, copy, health, prune, hasPublic: isDir(path.join(repo, "public")), nextConfig: nextConfigRel };

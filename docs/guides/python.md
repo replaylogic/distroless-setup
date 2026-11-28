@@ -170,7 +170,7 @@ def health() -> dict:
 | File | Why it exists |
 |---|---|
 | `Dockerfile` | Build stage (venv + dependencies) → distroless/python3 runtime |
-| `.dockerignore` | Keeps `.venv`, `__pycache__`, `.env*` and `*.key` files at any depth (except `.env.example`), `*.sqlite3` and caches out of the build context |
+| `.dockerignore` | Keeps `.venv`, `__pycache__`, `.env*`, `*.key` and `.npmrc` files at any depth (except `.env.example`), `*.sqlite3` and caches out of the build context |
 | `DISTROLESS-MIGRATION.md` | Project-specific actions, environment variables found, and deployment guidance |
 
 ### The Dockerfile, stage by stage

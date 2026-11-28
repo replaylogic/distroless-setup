@@ -205,7 +205,7 @@ Checks included in the report:
 - A hard-coded listen port.
 - A missing health endpoint (with a snippet for your framework).
 - `process.env` variables the app reads.
-- `.npmrc` tokens (with the BuildKit secret alternative).
+- `.npmrc` files: every Node image deletes them in the build stage after install and build, so they are not in the runtime image, but registry tokens in them stay in the build layers and cache (the report shows the BuildKit secret alternative). The Python `.dockerignore` excludes them at any depth.
 - `.env` files: which reach the build context (the recommended `.env` patterns match the repository root only), which a plain Node image deletes after the build (they stay in build-stage layers and the build cache, so pass build-time credentials as [BuildKit secrets](https://docs.docker.com/build/building/secrets/)), and what a Next.js image ships (root `.env.production` in standalone output, anything under `public/`). Injected environment variables do not create a file: if the app loads one itself (`node --env-file`, `process.loadEnvFile`), mount it read-only instead.
 - Code that shells out.
 - Dependencies that need system libraries distroless doesn't have, such as Puppeteer, Playwright and `canvas`.

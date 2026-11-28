@@ -3,7 +3,8 @@
 ## 0.4.1
 
 A security maintenance release. It raises the minimum Go version for the generated static
-server, keeps local `.env` and key files out of Node.js and Python runtime images, and makes
+server, keeps local `.env`, key and `.npmrc` files out of Node.js and Python runtime images
+(not every kind of credential file: see the limits below), and makes
 the generated build instructions refresh floating base images. Upgrading the CLI does not
 change files you already generated, images you already built or anything already deployed:
 see [Upgrading](#upgrading-from-040-and-earlier).
@@ -55,8 +56,8 @@ see [Upgrading](#upgrading-from-040-and-earlier).
     when the file is missing even with the variables set. Either change the app to read
     `process.env` without requiring the file, or mount the file read-only at the path it
     expects (a bind mount or a Kubernetes Secret volume).
-- **Next.js:** images are unchanged, because `next build` reads these files, and the report now
-  says exactly what ships. Next.js copies root `.env`/`.env.production` files into its
+- **Next.js:** `.env` handling is unchanged, because `next build` reads these files, and the
+  report now says exactly what ships. Next.js copies root `.env`/`.env.production` files into its
   standalone output and loads them at runtime. Env files under `public/` are copied into the
   image as public assets in both standalone and `next start` mode; Next.js 15.5 refused to
   serve dot-files there in testing, but never put credentials under `public/`. `next start`
@@ -65,6 +66,28 @@ see [Upgrading](#upgrading-from-040-and-earlier).
 - **Private keys at any depth** are kept out of Node.js and Python build contexts with
   `**/*.key`. Docker anchors `.dockerignore` patterns at the context root, so `*.key` does
   not match `certs/server.key`.
+- **`.npmrc` no longer reaches Node.js or Python runtime images.** `.npmrc` can hold npm
+  registry tokens. Node.js images whose runtime stage copies the application directory, or a
+  directory such as `public/`, could carry the project `.npmrc` (root or nested) into the
+  runtime image, as could every Python image.
+  - Every Node.js image (plain, Next.js standalone and `next start`) now deletes `.npmrc`
+    files outside `node_modules` in the build stage, after the install and build. The root
+    `.npmrc` is still copied in before the install, so private-registry authentication and
+    project npm settings keep working. This step touches only `.npmrc`: Next.js `.env`
+    behaviour is unchanged.
+  - The Python `.dockerignore` excludes `.npmrc` at any depth (`**/.npmrc`).
+  - Same limit as for `.env` files: a token in `.npmrc` stays in the build-stage layer it was
+    copied into, the build cache and any exported build stage. Pass registry tokens as a
+    [BuildKit secret mount](https://docs.docker.com/build/building/secrets/)
+    (`RUN --mount=type=secret,id=npmrc,target=/app/.npmrc npm ci`) instead; the report
+    shows how.
+  - Angular, React and static web images copy only the build output, so the project `.npmrc`
+    never reached them. Anything you put under `public/` is copied into the build output and
+    published by design, in every stack.
+- **Not covered:** other credential files in directories the runtime image copies, for
+  example `*.pem` files (the Node.js `.dockerignore` excludes them at the repository root
+  only; the Python one does not exclude them) or cloud credential files. Exclude them in
+  your own `.dockerignore`.
 - **Python `.dockerignore` matches `.env` files at any depth** (`**/.env`, `**/.env.*`,
   `!**/.env.example`). It previously excluded root-level ones only. The report lists the env
   files found: supply their values as environment variables, and mount a file read-only if
@@ -87,8 +110,8 @@ or anything already deployed. For each project:
 
 1. **Update the generated files.** Neither a new CLI version nor `docker build --pull` changes
    the Dockerfile and `.dockerignore` already in your repository.
-   - **Node.js and Python: required** to get the env-file and key protections, unless your
-     own Dockerfile and `.dockerignore` already do the equivalent.
+   - **Node.js and Python: required** to get the env-file, key and `.npmrc` protections,
+     unless your own Dockerfile and `.dockerignore` already do the equivalent.
    - **Static stacks: recommended.** `--pull` alone already moves an unpinned
      `golang:1-alpine` build to Go 1.27.4; the `go.mod` floor additionally stops a stale or
      older compiler.
@@ -98,7 +121,11 @@ or anything already deployed. For each project:
    by hand:
    - static stacks: set the `go` line of `server/go.mod` to `go 1.27.4`;
    - Node.js and Python: add `**/*.key` to `.dockerignore`; for Python also `**/.env`,
-     `**/.env.*` and `!**/.env.example`; for plain Node.js add, after the build step,
+     `**/.env.*`, `!**/.env.example` and `**/.npmrc`;
+   - every Node.js image: add, after the install and build steps,
+     `RUN find . -type f -name '.npmrc' ! -path './node_modules/*' -print -delete`. Do not add
+     `.npmrc` to the Node.js `.dockerignore` if the install needs it;
+   - plain Node.js images also: after the build step,
      `RUN find . -type f -name '.env*' ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -path './node_modules/*' -print -delete`.
 
    Re-running regenerates the Dockerfile, `.dockerignore` and, for static stacks,
@@ -128,10 +155,11 @@ or anything already deployed. For each project:
 5. **Redeploy** the rebuilt image (Node.js and Python too: the protections only apply to
    images built after step 1).
 
-**If an earlier image contained a key or `.env` file.** Excluding the file and rebuilding does
-not revoke anything already exposed. Check old images (for example `docker create`, then
-`docker cp <id>:/app/.env.production -`), rotate any credential or key that was baked in,
-and delete the affected images and tags from your registries, build caches and CI caches.
+**If an earlier image contained a key, `.env` or `.npmrc` file.** Excluding the file and
+rebuilding does not revoke anything already exposed. Check old images (for example
+`docker create`, then `docker cp <id>:/app/.npmrc -`), rotate any credential or key that was
+baked in (revoke and reissue npm or private-registry tokens found in an `.npmrc`), and delete
+the affected images and tags from your registries, build caches and CI caches.
 
 ### Tests
 
@@ -141,11 +169,15 @@ and delete the affected images and tags from your registries, build caches and C
   are kept. Report tests cover nested `.env.local` files, an existing recursive
   `.dockerignore` rule, the runtime env-file guidance, and the Next.js standalone,
   `next start` and `public/` cases; they also check that Next.js Dockerfiles never get the
-  env-file cleanup.
+  env-file cleanup, that every Node.js Dockerfile removes `.npmrc` after the install (which
+  still receives it), and that Python excludes `.npmrc` at any depth.
 - New Docker integration tests (`test/integration/secrets.test.js`) build a plain Node.js
-  image and a Python image with planted placeholder env and key files, and check the final
-  image: none of them is present and the application files are. Only Docker's "could not
-  find the file" answer counts as absent; any other `docker cp` error fails the test.
+  image, a Next.js standalone image and a Python image with planted placeholder env, key and
+  `.npmrc` files, and check the final image: none of them is present and the application
+  files are. The Node.js build records a harmless `.npmrc` setting to show the file was used
+  during the build; the Next.js image keeps its `.env.production` as before. Only Docker's
+  "could not find the file" answer counts as absent; any other `docker cp` error fails the
+  test.
 
 ## 0.4.0
 

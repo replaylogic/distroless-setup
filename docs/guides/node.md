@@ -209,6 +209,9 @@ RUN npm prune --omit=dev
 # .env files stay readable by the build above but are deleted before the runtime stage copies the app.
 # At runtime inject the values as environment variables, or mount the file read-only if the app loads it.
 RUN find . -type f -name '.env*' ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -path './node_modules/*' -print -delete
+# .npmrc may hold registry tokens: the install and build above can use it, then it is deleted so the
+# runtime stage never copies it. It stays in earlier build layers and the cache; prefer a BuildKit secret.
+RUN find . -type f -name '.npmrc' ! -path './node_modules/*' -print -delete
 
 
 # ---- Stage 2: runtime (distroless: no shell, no package manager) ----
@@ -359,7 +362,8 @@ Same `securityContext` + `httpGet` probe block as the other stacks, generated fo
 and health path your project actually uses. If your service uses Prisma, a Yarn Classic
 install with `@prisma/client`, or `.npmrc` registry tokens, the report calls those out
 specifically (Yarn Classic's `--ignore-scripts` prune can skip Prisma's generated client;
-`.npmrc` tokens should move to a BuildKit secret mount rather than being baked into a layer).
+`.npmrc` is deleted before the runtime stage, but tokens in it stay in the build layers and
+cache, so they should move to a BuildKit secret mount rather than being baked into a layer).
 
 ## Framework notes
 

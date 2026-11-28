@@ -534,11 +534,13 @@ const PLANTED = {
   ".env": DUMMY_ENV, ".env.local": DUMMY_ENV, ".env.production.local": DUMMY_ENV, ".env.production": DUMMY_ENV,
   ".env.example": "DUMMY_SECRET=\n", "server.key": DUMMY_KEY, "certs/nested.key": DUMMY_KEY, "config/.env.staging": DUMMY_ENV,
 };
+// Harmless npm configuration standing in for a registry-token .npmrc.
+const NPMRC = { ".npmrc": "fund=false\n", "config/.npmrc": "fund=false\n" };
 
 test("node: keys excluded at any depth, .env files kept for the build but removed before the runtime stage", () => {
   const n = project({ "package.json": { name: "svc", main: "index.js", scripts: { start: "node index.js" } }, "package-lock.json": "{}",
     "index.js": "require('http').createServer((q, s) => s.end('ok')).listen(process.env.PORT || 3000)", "lib/util.js": "",
-    "config/.env.local": DUMMY_ENV, ...PLANTED });
+    "config/.env.local": DUMMY_ENV, ...PLANTED, ...NPMRC });
   const rn = cli(n, "node");
   assert.equal(rn.code, 0, rn.out);
   const ni = rn.read(".dockerignore").split("\n");
@@ -546,7 +548,7 @@ test("node: keys excluded at any depth, .env files kept for the build but remove
     assert.equal(docker.dockerignoreExcludes(f, ni), true, `${f} should not be in the build context`);
   // Next.js and other build tools read these during the build, so they stay in the context.
   // The .env patterns are root-only, so a nested .env.local is in the context too.
-  for (const f of [".env.production", "config/.env.staging", "config/.env.local", "index.js", "lib/util.js", "package.json"])
+  for (const f of [".env.production", "config/.env.staging", "config/.env.local", "index.js", "lib/util.js", "package.json", ".npmrc", "config/.npmrc"])
     assert.equal(docker.dockerignoreExcludes(f, ni), false, `${f} should be in the build context`);
   // ...and the plain-node image (which copies the whole app) deletes them before the runtime stage.
   const df = rn.read("Dockerfile");
@@ -554,6 +556,10 @@ test("node: keys excluded at any depth, .env files kept for the build but remove
   assert.ok(cleanup > df.indexOf("COPY . .") && cleanup < df.indexOf("# ---- Stage 2"), df);
   assert.match(node.ENV_FILE_CLEANUP, /! -path '\.\/node_modules\/\*'/);
   assert.match(node.ENV_FILE_CLEANUP, /! -name '\.env\.example'/);
+  // .npmrc reaches the install (copied before it) and is deleted before the runtime stage.
+  assert.ok(df.indexOf("COPY .npmrc .npmrc") >= 0 && df.indexOf("COPY .npmrc .npmrc") < df.indexOf("RUN npm ci"), df);
+  const npmrcCleanup = df.indexOf(`RUN ${node.NPMRC_CLEANUP}`);
+  assert.ok(npmrcCleanup > cleanup && npmrcCleanup < df.indexOf("# ---- Stage 2"), df);
   const rep = rn.read("DISTROLESS-MIGRATION.md");
   // Every file the cleanup deletes is reported, including the nested .env.local...
   assert.match(rep, /`\.env\.production`, `config\/\.env\.local`, `config\/\.env\.staging` are in the build context, so the build can read them, and are deleted before the runtime stage copies the app: they are \*\*not in the final image\*\*/);
@@ -571,6 +577,8 @@ test("node: keys excluded at any depth, .env files kept for the build but remove
   assert.match(rep, /not out of earlier build-stage layers, the local build cache or an exported build stage/);
   assert.match(rep, /\[BuildKit secret mount\]\(https:\/\/docs\.docker\.com\/build\/building\/secrets\/\)/);
   assert.deepEqual(node.envFiles(n).sort(), [".env", ".env.local", ".env.production", ".env.production.local", "config/.env.local", "config/.env.staging"]);
+  assert.match(rep, /`\.npmrc`, `config\/\.npmrc` are available to the install and build, then deleted in the build stage, so they are not in the final runtime image\. They remain in earlier build-stage layers, the local build cache and any exported build stage/);
+  assert.match(rep, /RUN --mount=type=secret,id=npmrc,target=\/app\/\.npmrc/);
 });
 
 test("node: an existing recursive .dockerignore rule is respected in the .env report", () => {
@@ -588,12 +596,15 @@ test("node: an existing recursive .dockerignore rule is respected in the .env re
 test("node: Next.js keeps .env.production for next build and the report says where it ends up", () => {
   const d = project({ "package.json": { name: "web", scripts: { build: "next build", start: "next start" }, dependencies: { next: "15", react: "19", "react-dom": "19" } },
     "package-lock.json": "{}", "next.config.mjs": "export default { output: 'standalone' };\n", "app/page.js": "export default () => null;\n",
-    ".env.production": "NEXT_PUBLIC_DUMMY=x\n", ".env.staging": DUMMY_ENV, "public/ping.txt": "ok\n", "public/.env.production": DUMMY_ENV });
+    ".env.production": "NEXT_PUBLIC_DUMMY=x\n", ".env.staging": DUMMY_ENV, "public/ping.txt": "ok\n", "public/.env.production": DUMMY_ENV, ...NPMRC });
   const r = cli(d, "node");
   assert.equal(r.code, 0, r.out);
   const df = r.read("Dockerfile");
   assert.ok(!df.includes(node.ENV_FILE_CLEANUP), "standalone must not delete files Next.js loads at runtime");
-  assert.doesNotMatch(df, /^RUN find /m);
+  // Only the .npmrc cleanup runs for Next.js; it leaves .env files alone.
+  assert.deepEqual(df.match(/^RUN find .*$/gm), [`RUN ${node.NPMRC_CLEANUP}`]);
+  assert.doesNotMatch(node.NPMRC_CLEANUP, /\.env/);
+  assert.ok(df.indexOf(`RUN ${node.NPMRC_CLEANUP}`) > df.indexOf("RUN npm run build") && df.indexOf(`RUN ${node.NPMRC_CLEANUP}`) < df.indexOf("# ---- Stage 2"), df);
   const rep = r.read("DISTROLESS-MIGRATION.md");
   assert.match(rep, /`\.env\.production`: Next\.js copies this into `\.next\/standalone` and loads it at runtime, so it is \*\*in the image\*\*/);
   assert.match(rep, /`public\/\.env\.production`: copied with `public\/` into the image as a static asset\..*\*\*never put credentials or sensitive configuration under `public\/`\*\*/);
@@ -613,6 +624,7 @@ test("node: Next.js next start does not claim env files are absent when public/ 
   assert.match(r.read("Dockerfile"), /^CMD \["node_modules\/next\/dist\/bin\/next", "start"\]$/m, "this test needs next-start mode");
   assert.match(r.read("Dockerfile"), /^COPY --from=build --chown=65532:0 \/app\/public \.\/public$/m);
   assert.ok(!r.read("Dockerfile").includes(node.ENV_FILE_CLEANUP), "next start must not delete files Next.js reads");
+  assert.deepEqual(r.read("Dockerfile").match(/^RUN find .*$/gm), [`RUN ${node.NPMRC_CLEANUP}`]);
   const rep = r.read("DISTROLESS-MIGRATION.md");
   assert.match(rep, /`public\/\.env\.production`: copied with `public\/` into the image as a static asset/);
   assert.match(rep, /`\.env\.production`: not copied into the runtime image directly \(it gets `\.next`, `node_modules`, `package\.json`, `public` and the Next\.js config\), so `next start` does not load them at runtime/);
@@ -622,11 +634,11 @@ test("node: Next.js next start does not claim env files are absent when public/ 
 
 test("python: .env files and keys excluded at any depth, templates and app files kept", () => {
   const p = project({ "requirements.txt": "flask==3.1.3\ngunicorn==23.0.0\n", "app.py": "from flask import Flask\napp = Flask(__name__)\n",
-    "pkg/settings.py": "", ...PLANTED });
+    "pkg/settings.py": "", ...PLANTED, ...NPMRC });
   const rp = cli(p, "python");
   assert.equal(rp.code, 0, rp.out);
   const pi = rp.read(".dockerignore").split("\n");
-  for (const f of ["server.key", "certs/nested.key", ".env", ".env.production", "config/.env.staging", ".distroless-backup/x/Dockerfile"])
+  for (const f of ["server.key", "certs/nested.key", ".env", ".env.production", "config/.env.staging", ".distroless-backup/x/Dockerfile", ".npmrc", "config/.npmrc"])
     assert.equal(docker.dockerignoreExcludes(f, pi), true, `${f} should be excluded`);
   for (const f of [".env.example", "app.py", "pkg/settings.py", "requirements.txt"])
     assert.equal(docker.dockerignoreExcludes(f, pi), false, `${f} should be kept`);
@@ -635,6 +647,7 @@ test("python: .env files and keys excluded at any depth, templates and app files
   assert.match(rep, /`\.env`, `\.env\.local`, `\.env\.production`, `\.env\.production\.local`, `config\/\.env\.staging` match the recommended `\.dockerignore` entries/);
   assert.match(rep, /`load_dotenv\(\)` \(python-dotenv\) skips a missing file, but code that opens the file or requires it fails/);
   assert.match(rep, /mount the file read-only at its path/);
+  assert.match(rep, /`\.npmrc`, `config\/\.npmrc` match the recommended `\*\*\/\.npmrc` entry, so they stay out of the build context and the image/);
 });
 
 test("react generation: Create React App uses build/, REACT_APP_ analysis and the deprecation note", () => {
