@@ -1,5 +1,152 @@
 # Changelog
 
+## 0.4.1
+
+A security maintenance release. It raises the minimum Go version for the generated static
+server, keeps local `.env` and key files out of Node.js and Python runtime images, and makes
+the generated build instructions refresh floating base images. Upgrading the CLI does not
+change files you already generated, images you already built or anything already deployed:
+see [Upgrading](#upgrading-from-040-and-earlier).
+
+### Security
+
+- **Go toolchain floor for the static server (Angular, React, static web).** The generated
+  `server/go.mod` now says `go 1.27.4` (was `go 1.24`). The official `golang` images set
+  `GOTOOLCHAIN=local`, so compiling with an older Go, typically a stale locally cached
+  `golang:1-alpine` or an image pinned to an older release, now fails with
+  `go.mod requires go >= 1.27.4` instead of linking a standard library with known
+  vulnerabilities. Go 1.27.4 includes the fixes for:
+  - [GO-2026-6809](https://pkg.go.dev/vuln/GO-2026-6809) /
+    [CVE-2026-111943](https://www.cve.org/CVERecord?id=CVE-2026-111943), `crypto/x509`
+    distrust of compromised intermediates (fixed in 1.27.3). The server links
+    `crypto/x509` through `net/http` but serves plain HTTP and its health check only calls
+    `http://127.0.0.1`, so certificate verification is not reached at runtime.
+  - [GO-2026-6609](https://pkg.go.dev/vuln/GO-2026-6609) / CVE-2026-78667, CPU exhaustion
+    from Range headers with many ranges in `http.ServeContent` (fixed in 1.27.2). The server
+    serves every file through `ServeContent`, so this one **was reachable** in images whose
+    server was compiled with Go 1.27.0 or 1.27.1.
+  - [GO-2026-6859](https://pkg.go.dev/vuln/GO-2026-6859) and the other `net/http`,
+    `crypto/tls` and `net/textproto` fixes in 1.27.2 to 1.27.4. Those concern HTTP/2, TLS,
+    `MaxBytesReader`, multipart forms or CONNECT tunnels, none of which the server uses.
+- **Intentional compatibility restriction:** older Go release branches no longer satisfy the
+  minimum, even when patched within their own branch. `golang:1.26-alpine` (Go 1.26.11)
+  now fails the build. Use `golang:1-alpine` (the default) or a 1.27.4+ image. A builder
+  image that sets `GOTOOLCHAIN=auto` instead of `local` downloads Go 1.27.4 during the build
+  rather than failing, which needs network access to the Go toolchain proxy.
+- The `Go builder image` prompt states the real minimum (`Go 1.27.4+`, was `Go 1.24+`; Go 1.24
+  has been end-of-life since February 2026). The default is still `golang:1-alpine`.
+- **`.env` files no longer reach plain Node.js runtime images.** A plain Node image copies the
+  whole app directory into the runtime stage. The recommended `.dockerignore` excludes `.env`,
+  `.env.local` and `.env.*.local` at the repository root only, so other env files
+  (`.env.production`, `.env.staging`) and nested ones (`config/.env.local`) were copied into the
+  runtime image. They now stay available to the build and are deleted in the build stage before
+  the runtime stage copies the app. The report lists every file the cleanup affects, judged
+  against your existing `.dockerignore` plus the recommended entries.
+  - **Limit:** this keeps the files out of the *final runtime image* only. A file copied into
+    the build context is still in earlier build-stage layers, the local build cache and any
+    exported build stage, and a value a build step compiles into its output stays there. For
+    credentials the build itself needs, use a
+    [BuildKit secret mount](https://docs.docker.com/build/building/secrets/) instead of a file
+    in the build context; it keeps the value out of layers and cache, though not out of
+    anything the build writes it into.
+  - **Runtime values:** injecting environment variables (`docker run -e` / `--env-file`,
+    Kubernetes `env`/`envFrom`) does not create a file. If the app loads the file itself
+    (`node --env-file=.env.production`, `process.loadEnvFile(".env.production")`), it fails
+    when the file is missing even with the variables set. Either change the app to read
+    `process.env` without requiring the file, or mount the file read-only at the path it
+    expects (a bind mount or a Kubernetes Secret volume).
+- **Next.js:** images are unchanged, because `next build` reads these files, and the report now
+  says exactly what ships. Next.js copies root `.env`/`.env.production` files into its
+  standalone output and loads them at runtime. Env files under `public/` are copied into the
+  image as public assets in both standalone and `next start` mode; Next.js 15.5 refused to
+  serve dot-files there in testing, but never put credentials under `public/`. `next start`
+  images do not contain root env files. Values used during the build can still be embedded in
+  `.next` or client JavaScript (`NEXT_PUBLIC_*`).
+- **Private keys at any depth** are kept out of Node.js and Python build contexts with
+  `**/*.key`. Docker anchors `.dockerignore` patterns at the context root, so `*.key` does
+  not match `certs/server.key`.
+- **Python `.dockerignore` matches `.env` files at any depth** (`**/.env`, `**/.env.*`,
+  `!**/.env.example`). It previously excluded root-level ones only. The report lists the env
+  files found: supply their values as environment variables, and mount a file read-only if
+  the app opens it directly (`load_dotenv()` skips a missing file; code that requires it
+  does not).
+- The report and summary print `docker build --pull ...`. Without `--pull`, Docker reuses
+  whatever copy of a floating tag (`golang:1-alpine`, `node:24-trixie-slim`,
+  `gcr.io/distroless/...:nonroot`) is cached locally and never picks up patched images.
+
+### Fixed
+
+- The Python Dockerfile comment and the "Before we start" panel said the runtime has "no
+  pip". The distroless image has no system package manager and no shell, but the copied
+  virtualenv keeps its own `pip` (not on `PATH`). The text now says so.
+
+### Upgrading from 0.4.0 and earlier
+
+Upgrading the CLI does not patch Dockerfiles you already generated, images you already built
+or anything already deployed. For each project:
+
+1. **Update the generated files.** Neither a new CLI version nor `docker build --pull` changes
+   the Dockerfile and `.dockerignore` already in your repository.
+   - **Node.js and Python: required** to get the env-file and key protections, unless your
+     own Dockerfile and `.dockerignore` already do the equivalent.
+   - **Static stacks: recommended.** `--pull` alone already moves an unpinned
+     `golang:1-alpine` build to Go 1.27.4; the `go.mod` floor additionally stops a stale or
+     older compiler.
+
+   Review your customisations and any earlier `.distroless-backup/` contents first. Then
+   either re-run `npx distroless-setup@0.4.1` in the project, or make the equivalent changes
+   by hand:
+   - static stacks: set the `go` line of `server/go.mod` to `go 1.27.4`;
+   - Node.js and Python: add `**/*.key` to `.dockerignore`; for Python also `**/.env`,
+     `**/.env.*` and `!**/.env.example`; for plain Node.js add, after the build step,
+     `RUN find . -type f -name '.env*' ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -path './node_modules/*' -print -delete`.
+
+   Re-running regenerates the Dockerfile, `.dockerignore` and, for static stacks,
+   `server/`, and overwrites your edits. Every replaced file is copied to
+   `.distroless-backup/<timestamp>/` first.
+2. **Review the changes** (`git diff`, or diff against `.distroless-backup/<timestamp>/`),
+   re-apply any customisations, and read the report's *Environment variables* section: if the
+   app loads an env file that is no longer in the image, inject the values or mount the file
+   (see the runtime note above).
+3. **Build with `docker build --pull`.** `--pull` only gives you a patched compiler or base
+   image if the image *reference* in your Dockerfile resolves to a patched version. The
+   default `golang:1-alpine` does. A Dockerfile pinned to an older Go (for example
+   `golang:1.27.1-alpine`, `golang:1.26-alpine` or an old `@sha256:` digest) stays on that
+   version: change the reference to Go 1.27.4 or newer (with the `go.mod` floor in place,
+   the build fails until you do).
+4. **Verify the compiled server** (static stacks). The project already has a `server/`
+   directory, so extract the binary to a temporary location:
+
+   ```bash
+   tmp=$(mktemp -d) && id=$(docker create <image>) \
+     && docker cp "$id:/app/server" "$tmp/server-bin" && docker rm "$id" >/dev/null \
+     && docker run --rm -i golang:1-alpine sh -c "cat > /tmp/s && go version /tmp/s" < "$tmp/server-bin"; rm -rf "$tmp"
+   ```
+
+   Expect `go1.27.4` or newer. With Go installed locally, `go version "$tmp/server-bin"`
+   works too. The binary is streamed over stdin, so no bind mount is needed.
+5. **Redeploy** the rebuilt image (Node.js and Python too: the protections only apply to
+   images built after step 1).
+
+**If an earlier image contained a key or `.env` file.** Excluding the file and rebuilding does
+not revoke anything already exposed. Check old images (for example `docker create`, then
+`docker cp <id>:/app/.env.production -`), rotate any credential or key that was baked in,
+and delete the affected images and tags from your registries, build caches and CI caches.
+
+### Tests
+
+- Unit tests pin the `go.mod` floor, the `--pull` build command, Docker's root-anchored
+  `.dockerignore` matching, and, for Node.js and Python, the exclusion of root and nested
+  keys, `.env` files and `.distroless-backup/` while application files and `.env.example`
+  are kept. Report tests cover nested `.env.local` files, an existing recursive
+  `.dockerignore` rule, the runtime env-file guidance, and the Next.js standalone,
+  `next start` and `public/` cases; they also check that Next.js Dockerfiles never get the
+  env-file cleanup.
+- New Docker integration tests (`test/integration/secrets.test.js`) build a plain Node.js
+  image and a Python image with planted placeholder env and key files, and check the final
+  image: none of them is present and the application files are. Only Docker's "could not
+  find the file" answer counts as absent; any other `docker cp` error fails the test.
+
 ## 0.4.0
 
 A feature release: static Vite apps that don't use React now get the same hardened static
