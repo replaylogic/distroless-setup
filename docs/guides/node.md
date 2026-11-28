@@ -170,7 +170,7 @@ specifically](#nextjs-specifically) below.)
 | File | Why it exists |
 |---|---|
 | `Dockerfile` | Debian build stage → distroless/nodejs runtime, two stages total |
-| `.dockerignore` | Keeps `node_modules`, `.next`, `dist`, `.env*` and key files out of the build context |
+| `.dockerignore` | Keeps `node_modules`, `.next`, `dist`, `.env`, `.env.local`, `.env.*.local`, root `*.pem` and `*.key` files at any depth out of the build context. Other `.env.*` files (for example `.env.production`) stay in the context for build tools, and a plain Node image deletes them before the runtime stage (they stay in build-stage layers and the build cache). The `.env` patterns match the repository root only, so nested files such as `config/.env.local` are also in the context, and also deleted |
 | `DISTROLESS-MIGRATION.md` | Project-specific actions, environment variables found, and deployment guidance |
 
 ### The Dockerfile, stage by stage
@@ -206,6 +206,9 @@ RUN npm ci
 COPY . .
 RUN npm run build
 RUN npm prune --omit=dev
+# .env files stay readable by the build above but are deleted before the runtime stage copies the app.
+# At runtime inject the values as environment variables, or mount the file read-only if the app loads it.
+RUN find . -type f -name '.env*' ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -path './node_modules/*' -print -delete
 
 
 # ---- Stage 2: runtime (distroless: no shell, no package manager) ----
@@ -297,7 +300,7 @@ Here's what the tool's closing summary looks like once the dry run finishes:
 ## 7. Build the image
 
 ```bash
-docker build -t fixture-express-ts:distroless .
+docker build --pull -t fixture-express-ts:distroless .
 ```
 
 ## 8. Run it locally

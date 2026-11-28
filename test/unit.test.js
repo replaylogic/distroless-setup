@@ -177,6 +177,19 @@ test("generated Go escapes non-ASCII and quotes", () => {
   assert.match(go, /\{Key: "k", Env: "K", Raw: false\}/);
 });
 
+test("Go server module refuses toolchains with known standard-library vulnerabilities", () => {
+  // The official golang images set GOTOOLCHAIN=local, so this `go` line makes `go build`
+  // fail on an older (for example stale, cached) compiler instead of producing a
+  // vulnerable binary. 1.27.4 is the first 1.27 release with the fixes for GO-2026-6809
+  // (CVE-2026-111943) and GO-2026-6859, and the 1.27.2 fixes for GO-2026-6609.
+  const m = /^go (\d+)\.(\d+)\.(\d+)$/m.exec(spa.GO_MOD);
+  assert.ok(m, `go.mod needs a full go version: ${spa.GO_MOD}`);
+  const v = m.slice(1).map(Number);
+  assert.ok(v[0] > 1 || v[1] > 27 || (v[1] === 27 && v[2] >= 4), `go.mod allows go ${m.slice(1).join(".")}`);
+  assert.equal(`${v.join(".")}`, spa.GO_MIN_VERSION);
+  assert.match(spa.GO_IMAGE, /^golang:1(-|$)/, "the default builder must track the newest Go release");
+});
+
 // ---- Node ---------------------------------------------------------------------------------
 test("scriptEntry reads the file node runs", () => {
   assert.equal(node.scriptEntry("node dist/main"), "dist/main.js");
@@ -493,6 +506,135 @@ test("react generation: Vite app gets a 3-stage static image, build ARGs and a h
   assert.match(rep, /`\.env\.production` is excluded from the build context/);
   assert.match(rep, /`vite preview` is a local preview server and is not used/);
   assert.match(rep, /writes nothing to disk at runtime/);
+  // Floating base tags (golang:1-alpine, node:24-trixie-slim) are only refreshed when the
+  // build pulls them; a cached copy keeps an unpatched compiler or runtime.
+  assert.match(rep, /^docker build --pull -t web:distroless \.$/m);
+  assert.match(r.out, /docker build --pull -t web:distroless \./);
+  assert.match(r.read("server/go.mod"), new RegExp(`^go ${spa.GO_MIN_VERSION.replace(/\./g, "\\.")}$`, "m"));
+});
+
+test("dockerignoreExcludes follows Docker's root-anchored patterns", () => {
+  // Docker anchors patterns at the context root: *.key does NOT match certs/x.key.
+  assert.equal(docker.dockerignoreExcludes("certs/server.key", ["*.key"]), false);
+  assert.equal(docker.dockerignoreExcludes("server.key", ["**/*.key"]), true);
+  assert.equal(docker.dockerignoreExcludes("certs/deep/server.key", ["**/*.key"]), true);
+  assert.equal(docker.dockerignoreExcludes("config/.env.example", ["**/.env.*", "!**/.env.example"]), false);
+  assert.equal(docker.dockerignoreExcludes("config/.env.production", ["**/.env.*", "!**/.env.example"]), true);
+  // The Node stack's .env patterns are root-only: config/.env.local stays in the context.
+  assert.equal(docker.dockerignoreExcludes(".env.local", [".env.local"]), true);
+  assert.equal(docker.dockerignoreExcludes("config/.env.local", [".env", ".env.local", ".env.*.local"]), false);
+  assert.equal(docker.dockerignoreExcludes("config/.env.local", ["**/.env.local"]), true);
+  assert.equal(docker.dockerignoreExcludes(".env.local", [".env.local", "!.env.local"]), false);
+});
+
+// Synthetic placeholders only: no real credentials or keys.
+const DUMMY_KEY = "DUMMY TEST KEY, NOT A SECRET\n";
+const DUMMY_ENV = "DUMMY_SECRET=not-a-secret\n";
+const PLANTED = {
+  ".env": DUMMY_ENV, ".env.local": DUMMY_ENV, ".env.production.local": DUMMY_ENV, ".env.production": DUMMY_ENV,
+  ".env.example": "DUMMY_SECRET=\n", "server.key": DUMMY_KEY, "certs/nested.key": DUMMY_KEY, "config/.env.staging": DUMMY_ENV,
+};
+
+test("node: keys excluded at any depth, .env files kept for the build but removed before the runtime stage", () => {
+  const n = project({ "package.json": { name: "svc", main: "index.js", scripts: { start: "node index.js" } }, "package-lock.json": "{}",
+    "index.js": "require('http').createServer((q, s) => s.end('ok')).listen(process.env.PORT || 3000)", "lib/util.js": "",
+    "config/.env.local": DUMMY_ENV, ...PLANTED });
+  const rn = cli(n, "node");
+  assert.equal(rn.code, 0, rn.out);
+  const ni = rn.read(".dockerignore").split("\n");
+  for (const f of ["server.key", "certs/nested.key", ".env", ".env.local", ".env.production.local", ".distroless-backup/x/Dockerfile"])
+    assert.equal(docker.dockerignoreExcludes(f, ni), true, `${f} should not be in the build context`);
+  // Next.js and other build tools read these during the build, so they stay in the context.
+  // The .env patterns are root-only, so a nested .env.local is in the context too.
+  for (const f of [".env.production", "config/.env.staging", "config/.env.local", "index.js", "lib/util.js", "package.json"])
+    assert.equal(docker.dockerignoreExcludes(f, ni), false, `${f} should be in the build context`);
+  // ...and the plain-node image (which copies the whole app) deletes them before the runtime stage.
+  const df = rn.read("Dockerfile");
+  const cleanup = df.indexOf(`RUN ${node.ENV_FILE_CLEANUP}`);
+  assert.ok(cleanup > df.indexOf("COPY . .") && cleanup < df.indexOf("# ---- Stage 2"), df);
+  assert.match(node.ENV_FILE_CLEANUP, /! -path '\.\/node_modules\/\*'/);
+  assert.match(node.ENV_FILE_CLEANUP, /! -name '\.env\.example'/);
+  const rep = rn.read("DISTROLESS-MIGRATION.md");
+  // Every file the cleanup deletes is reported, including the nested .env.local...
+  assert.match(rep, /`\.env\.production`, `config\/\.env\.local`, `config\/\.env\.staging` are in the build context, so the build can read them, and are deleted before the runtime stage copies the app: they are \*\*not in the final image\*\*/);
+  assert.match(rn.out, /3 \.env file\(s\) are deleted from the image; provide them at runtime/);
+  // ...and only root-level files are described as kept out of the build context, conditionally.
+  const kept = rep.split("\n").find((l) => l.includes("should stay out of the build context"));
+  assert.ok(kept, rep);
+  assert.match(kept, /^`\.env`, `\.env\.local`, `\.env\.production\.local` should stay out of the build context with the recommended `\.dockerignore` entries/);
+  assert.doesNotMatch(kept, /config\//);
+  assert.match(kept, /match the repository root only/);
+  // Injected variables do not create a file: say so, and offer the read-only mount.
+  assert.match(rep, /`node --env-file=<file>` and `process\.loadEnvFile\(<file>\)` still fail when it is missing/);
+  assert.match(rep, /mount it read-only at the path it expects/);
+  // Deleting a file does not scrub earlier layers or the cache; BuildKit secrets for build-time credentials.
+  assert.match(rep, /not out of earlier build-stage layers, the local build cache or an exported build stage/);
+  assert.match(rep, /\[BuildKit secret mount\]\(https:\/\/docs\.docker\.com\/build\/building\/secrets\/\)/);
+  assert.deepEqual(node.envFiles(n).sort(), [".env", ".env.local", ".env.production", ".env.production.local", "config/.env.local", "config/.env.staging"]);
+});
+
+test("node: an existing recursive .dockerignore rule is respected in the .env report", () => {
+  const n = project({ "package.json": { name: "svc", main: "index.js", scripts: { start: "node index.js" } }, "package-lock.json": "{}",
+    "index.js": "require('http').createServer((q, s) => s.end('ok')).listen(process.env.PORT || 3000)",
+    ".dockerignore": "node_modules\n**/.env*\n!**/.env.example\n", ".env.production": DUMMY_ENV, "config/.env.local": DUMMY_ENV });
+  const rn = cli(n, "node");
+  assert.equal(rn.code, 0, rn.out);
+  const rep = rn.read("DISTROLESS-MIGRATION.md");
+  assert.match(rep, /`\.env\.production`, `config\/\.env\.local` should stay out of the build context/);
+  assert.doesNotMatch(rep, /deleted before the runtime stage/);
+  assert.doesNotMatch(rn.out, /deleted from the image/);
+});
+
+test("node: Next.js keeps .env.production for next build and the report says where it ends up", () => {
+  const d = project({ "package.json": { name: "web", scripts: { build: "next build", start: "next start" }, dependencies: { next: "15", react: "19", "react-dom": "19" } },
+    "package-lock.json": "{}", "next.config.mjs": "export default { output: 'standalone' };\n", "app/page.js": "export default () => null;\n",
+    ".env.production": "NEXT_PUBLIC_DUMMY=x\n", ".env.staging": DUMMY_ENV, "public/ping.txt": "ok\n", "public/.env.production": DUMMY_ENV });
+  const r = cli(d, "node");
+  assert.equal(r.code, 0, r.out);
+  const df = r.read("Dockerfile");
+  assert.ok(!df.includes(node.ENV_FILE_CLEANUP), "standalone must not delete files Next.js loads at runtime");
+  assert.doesNotMatch(df, /^RUN find /m);
+  const rep = r.read("DISTROLESS-MIGRATION.md");
+  assert.match(rep, /`\.env\.production`: Next\.js copies this into `\.next\/standalone` and loads it at runtime, so it is \*\*in the image\*\*/);
+  assert.match(rep, /`public\/\.env\.production`: copied with `public\/` into the image as a static asset\..*\*\*never put credentials or sensitive configuration under `public\/`\*\*/);
+  assert.match(rep, /`\.env\.staging`: not copied into the runtime image directly/);
+  assert.match(rep, /`NEXT_PUBLIC_\*` is inlined into client JavaScript, and env values used while pre-rendering pages are written into `\.next`/);
+  assert.doesNotMatch(rep, /are \*\*not in the final image\*\*/, "nothing is deleted for Next.js");
+  assert.match(r.out, /Keep secrets out of \.env\.production, \.env\.staging, public\/\.env\.production/);
+});
+
+test("node: Next.js next start does not claim env files are absent when public/ ships them", () => {
+  // A dynamic `output` keeps the current config, so --yes picks `next start` mode.
+  const d = project({ "package.json": { name: "web", scripts: { build: "next build", start: "next start" }, dependencies: { next: "15", react: "19", "react-dom": "19" } },
+    "package-lock.json": "{}", "next.config.mjs": "export default { output: process.env.NEXT_OUTPUT };\n", "app/page.js": "export default () => null;\n",
+    ".env.production": DUMMY_ENV, "public/.env.production": DUMMY_ENV });
+  const r = cli(d, "node");
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.read("Dockerfile"), /^CMD \["node_modules\/next\/dist\/bin\/next", "start"\]$/m, "this test needs next-start mode");
+  assert.match(r.read("Dockerfile"), /^COPY --from=build --chown=65532:0 \/app\/public \.\/public$/m);
+  assert.ok(!r.read("Dockerfile").includes(node.ENV_FILE_CLEANUP), "next start must not delete files Next.js reads");
+  const rep = r.read("DISTROLESS-MIGRATION.md");
+  assert.match(rep, /`public\/\.env\.production`: copied with `public\/` into the image as a static asset/);
+  assert.match(rep, /`\.env\.production`: not copied into the runtime image directly \(it gets `\.next`, `node_modules`, `package\.json`, `public` and the Next\.js config\), so `next start` does not load them at runtime/);
+  assert.doesNotMatch(rep, /`public\/\.env\.production`[^\n]*not copied/);
+  assert.doesNotMatch(rep, /standalone/);
+});
+
+test("python: .env files and keys excluded at any depth, templates and app files kept", () => {
+  const p = project({ "requirements.txt": "flask==3.1.3\ngunicorn==23.0.0\n", "app.py": "from flask import Flask\napp = Flask(__name__)\n",
+    "pkg/settings.py": "", ...PLANTED });
+  const rp = cli(p, "python");
+  assert.equal(rp.code, 0, rp.out);
+  const pi = rp.read(".dockerignore").split("\n");
+  for (const f of ["server.key", "certs/nested.key", ".env", ".env.production", "config/.env.staging", ".distroless-backup/x/Dockerfile"])
+    assert.equal(docker.dockerignoreExcludes(f, pi), true, `${f} should be excluded`);
+  for (const f of [".env.example", "app.py", "pkg/settings.py", "requirements.txt"])
+    assert.equal(docker.dockerignoreExcludes(f, pi), false, `${f} should be kept`);
+  assert.match(rp.read("Dockerfile"), /runtime \(distroless: no shell, no apt, non-root; \/venv keeps its own pip\)/);
+  const rep = rp.read("DISTROLESS-MIGRATION.md");
+  assert.match(rep, /`\.env`, `\.env\.local`, `\.env\.production`, `\.env\.production\.local`, `config\/\.env\.staging` match the recommended `\.dockerignore` entries/);
+  assert.match(rep, /`load_dotenv\(\)` \(python-dotenv\) skips a missing file, but code that opens the file or requires it fails/);
+  assert.match(rep, /mount the file read-only at its path/);
 });
 
 test("react generation: Create React App uses build/, REACT_APP_ analysis and the deprecation note", () => {

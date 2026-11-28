@@ -103,7 +103,7 @@ export function renderReport(ctx: Ctx, r: StackResult, hits: string[]): string {
   const tag = `${r.imageName}:distroless`;
   const run = [`docker run --rm -p ${r.port}:${r.port}`, ...r.runEnv.map((e) => `  ${e}`), `  ${tag}`].join(" \\\n");
   const tmpfs = r.writablePaths.map((p) => `--tmpfs ${p} `).join("");
-  L.push("## Build, run, verify", "", "```bash", `docker build -t ${tag} .`, run, "",
+  L.push("## Build, run, verify", "", "```bash", `docker build --pull -t ${tag} .`, run, "",
     ...(r.healthPath ? [`curl -si http://localhost:${r.port}${r.healthPath}`] : []), ...r.verify,
     `docker run --rm --entrypoint sh ${tag}   # fails: there is no shell, as intended`,
     `docker inspect --format '{{.State.Health.Status}}' <container-id>`, "",
@@ -138,7 +138,7 @@ export function printSummary(ctx: Ctx, r: StackResult, hits: string[], backup: s
     [r.stack, r.consoleFacts],
     [s(`Action required (${items.length})`, "yellow"), items.map((it, i) => `${s(i + 1 + ".", "yellow", "bold")} ${it.short}`)],
     ["Next", [
-      `${s("$", "gray")} docker build -t ${r.imageName}:distroless .`,
+      `${s("$", "gray")} docker build --pull -t ${r.imageName}:distroless .`,
       `${s("$", "gray")} docker run --rm -p ${r.port}:${r.port} ${r.imageName}:distroless`,
       "",
       `${s(G.arrow, "cyan")} Full details: ${s(reportRel, "cyan", "bold")}`,

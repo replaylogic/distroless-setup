@@ -251,7 +251,7 @@ line by line (`Name: value`).
 | `Container port` | The port the container listens on | `8080` | You need a specific port for some downstream convention | Sets `EXPOSE` and the `PORT` env var read by the Go server |
 | `Runtime base image` | The final distroless base image | `gcr.io/distroless/static-debian13:nonroot` | You mirror images through a private registry | The Dockerfile's last `FROM` |
 | `Pin it by digest? paste sha256:...` | Whether to pin the image by content digest instead of just a tag | Leave blank for local dev; pin in CI once you have a digest | You want fully reproducible, scan-stable builds | Appends `@sha256:...` to the image reference everywhere it's used |
-| `Go builder image (Go 1.24+)` | Which Go image compiles the static file server | `golang:1-alpine` | You mirror images privately | Second Dockerfile stage's `FROM` |
+| `Go builder image (Go 1.27.4+)` | Which Go image compiles the static file server | `golang:1-alpine` | You mirror images privately | Second Dockerfile stage's `FROM` |
 | `Directory for the Go server source` | Where the generated Go server files land in your repo | `server` | A `server/` folder already exists for something else | Creates `main.go`, `go.mod`, `zz_generated_config.go` there; re-running the tool regenerates them in place |
 
 **Why Go, in an Angular app?** The Go server isn't part of your application — it's a
@@ -441,7 +441,7 @@ Here's what the tool's closing summary looks like once the dry run finishes:
 ## 7. Build the image
 
 ```bash
-docker build -t fixture-spa:distroless .
+docker build --pull -t fixture-spa:distroless .
 ```
 
 ## 8. Run it locally

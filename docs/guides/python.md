@@ -55,9 +55,10 @@ all route to the same stack.
 
 ```
 ╭── Before we start ─────────────────────────────────────────────╮
-│ The app will run on distroless Python: no shell, no pip,       │
+│ The app will run on distroless Python: no shell, no apt,       │
 │ non-root. A build stage creates a virtualenv with the same     │
-│ Python, then only the venv and your code are copied across.    │
+│ Python, then only the venv (which keeps its own pip, not on    │
+│ PATH) and your code are copied across.                         │
 │                                                                    │
 │ Detected: FastAPI, pip                                           │
 │ Runtime Python: 3.13 (the only version distroless publishes, on  │
@@ -169,7 +170,7 @@ def health() -> dict:
 | File | Why it exists |
 |---|---|
 | `Dockerfile` | Build stage (venv + dependencies) → distroless/python3 runtime |
-| `.dockerignore` | Keeps `.venv`, `__pycache__`, `.env*`, `*.sqlite3` and caches out of the build context |
+| `.dockerignore` | Keeps `.venv`, `__pycache__`, `.env*` and `*.key` files at any depth (except `.env.example`), `*.sqlite3` and caches out of the build context |
 | `DISTROLESS-MIGRATION.md` | Project-specific actions, environment variables found, and deployment guidance |
 
 ### The Dockerfile, stage by stage
@@ -185,7 +186,7 @@ Stage 1 — build (python:3.13-slim-trixie)
     ▼
 Stage 2 — runtime (gcr.io/distroless/python3-debian13:nonroot)
       contains: /venv (the whole virtualenv) + /app (your code)
-      no pip, no shell, no apt
+      no shell, no apt; pip exists only inside /venv (not on PATH)
 ```
 
 The actual generated `Dockerfile` for this fixture:
@@ -212,7 +213,7 @@ RUN /venv/bin/pip install -r requirements.txt
 COPY . .
 
 
-# ---- Stage 2: runtime (distroless: no shell, no pip, non-root) ----
+# ---- Stage 2: runtime (distroless: no shell, no apt, non-root; /venv keeps its own pip) ----
 FROM gcr.io/distroless/python3-debian13:nonroot
 WORKDIR /app
 COPY --from=build --chown=65532:0 /venv /venv
@@ -263,7 +264,7 @@ Here's what the tool's closing summary looks like once the dry run finishes:
 ## 7. Build the image
 
 ```bash
-docker build -t python-fastapi-uvicorn:distroless .
+docker build --pull -t python-fastapi-uvicorn:distroless .
 ```
 
 ## 8. Run it locally

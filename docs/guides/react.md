@@ -272,7 +272,7 @@ Here's what the tool's closing summary looks like once the dry run finishes:
 ## 7. Build the image
 
 ```bash
-docker build -t fixture-react-vite:distroless \
+docker build --pull -t fixture-react-vite:distroless \
   --build-arg VITE_API_URL=https://api.example.com \
   --build-arg VITE_APP_TITLE="My App" \
   .
