@@ -242,7 +242,7 @@ function renderDockerfile(b: Build): string {
   if (b.extraPkgs.length) L.push(`# Added by distroless-setup; move it into your dependency file and pin it`, `RUN /venv/bin/pip install ${b.extraPkgs.join(" ")}`);
   if (b.collectstatic) L.push("", "# Static files are collected at build time (there is no shell at runtime)", `RUN ${b.collectstatic}`);
   L.push("", "",
-    "# ---- Stage 2: runtime (distroless: no shell, no pip, non-root) ----",
+    "# ---- Stage 2: runtime (distroless: no shell, no apt, non-root; /venv keeps its own pip) ----",
     `FROM ${b.image}`,
     "WORKDIR /app",
     "# Group 0 ownership keeps files readable under OpenShift's arbitrary UIDs.",
@@ -290,9 +290,9 @@ export const pythonStack: Stack = {
     const specs = pythonSpecs(repo);
     const bad = specs.filter((x) => !specAllows(x.spec, RUNTIME_PY));
     panel("Before we start", [[null, [
-      "The app will run on distroless Python: no shell, no pip, non-root. A build",
-      "stage creates a virtualenv with the same Python, then only the venv and your",
-      "code are copied across.",
+      "The app will run on distroless Python: no shell, no apt, non-root. A build",
+      "stage creates a virtualenv with the same Python, then only the venv (which",
+      "keeps its own pip, not on PATH) and your code are copied across.",
       "",
       `Detected: ${s(FW_LABEL[fw], "cyan", "bold")}, ${s(pm === "pip-project" ? "pip (pyproject/setup.py)" : pm, "cyan")}` +
         (specs.length ? `, Python ${specs.map((x) => x.spec).join(" / ")}` : ""),
@@ -416,6 +416,9 @@ export const pythonStack: Stack = {
 
     // ---- checks
     const envs = envVars(files);
+    const dotenv = [...walkFiles(repo, (f) => /^\.env/.test(path.basename(f)) && !/^\.env\.(?:example|sample|template)$/.test(path.basename(f)))]
+      .map((f) => rel(repo, f)).filter((f) => !f.startsWith(".distroless-backup/"));
+    const npmrc = [...walkFiles(repo, (f) => path.basename(f) === ".npmrc")].map((f) => rel(repo, f)).filter((f) => !f.startsWith(".distroless-backup/"));
     const libs = Object.keys(SYSTEM_LIBS).filter((k) => has(t, k) && !(k === "psycopg" && /psycopg\[[^\]]*binary/.test(t)) && !(k === "psycopg2" && has(t, "psycopg2-binary") && !/(^|[\s"'])psycopg2\s*([<>=~!;"'\s]|$)/m.test(t)));
     const shells = shellUsage(repo, files);
     if (libs.length) actions.push({ short: `${libs.length} dependenc${libs.length > 1 ? "ies need" : "y needs"} system libraries distroless doesn't ship`, md: `Replace or check ${libs.map((l) => `\`${l}\``).join(", ")}: they need system libraries or binaries that distroless doesn't ship. See [Runtime checks](#runtime-checks).` });
@@ -443,7 +446,9 @@ export const pythonStack: Stack = {
       ].join("\n"),
       ["## Environment variables", "", envs.length ? `Found ${envs.length} variable(s) read through \`os.environ\`, \`os.getenv\`, django-environ or python-decouple:` : "No environment variable reads were found in the scanned sources.", "",
         ...(envs.length ? [mdTable(["Variable"], envs.map((v) => [`\`${v}\``]))] : []), "",
-        "Settings classes (e.g. pydantic `BaseSettings`) read env vars by field name and aren't listed here."].join("\n"),
+        "Settings classes (e.g. pydantic `BaseSettings`) read env vars by field name and aren't listed here.",
+        ...(dotenv.length ? ["", `${dotenv.map((f) => `\`${f}\``).join(", ")} match${dotenv.length > 1 ? "" : "es"} the recommended \`.dockerignore\` entries (\`**/.env\`, \`**/.env.*\`, keeping \`.env.example\`), so ${dotenv.length > 1 ? "they stay" : "it stays"} out of the build context and the image unless an edited \`.dockerignore\` re-includes ${dotenv.length > 1 ? "them" : "it"}. Supply the values as environment variables. \`load_dotenv()\` (python-dotenv) skips a missing file, but code that opens the file or requires it fails: change it to read \`os.environ\`, or mount the file read-only at its path (\`docker run -v\` or a Kubernetes Secret volume).`] : []),
+        ...(npmrc.length ? ["", `${npmrc.map((f) => `\`${f}\``).join(", ")} match${npmrc.length > 1 ? "" : "es"} the recommended \`**/.npmrc\` entry, so ${npmrc.length > 1 ? "they stay" : "it stays"} out of the build context and the image unless an edited \`.dockerignore\` re-includes ${npmrc.length > 1 ? "them" : "it"}.`] : [])].join("\n"),
       ["## Runtime checks", "",
         ...(libs.length ? ["Dependencies that need system libraries or binaries distroless doesn't have:", "", ...libs.map((l) => `- \`${l}\`: ${SYSTEM_LIBS[l]}`), ""] : ["No dependencies with known distroless issues were found.", ""]),
         ...(shells.length ? ["Code that runs shell commands or external tools:", "", ...shells.map((h) => `- \`${h}\``), ""] : [])].join("\n"),
@@ -461,7 +466,7 @@ export const pythonStack: Stack = {
       // PYTHONDONTWRITEBYTECODE keeps the tree clean; /tmp covers temp files and uploads.
       // Gunicorn's worker heartbeat lives in /dev/shm, which Docker mounts writable anyway.
       writablePaths: ["/tmp"],
-      dockerignoreRecommended: [".git", ".venv", "venv", "env", "__pycache__", "*.pyc", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".coverage", "htmlcov", ".env", ".env.*", "!.env.example", "*.sqlite3", "node_modules"],
+      dockerignoreRecommended: [".git", ".venv", "venv", "env", "__pycache__", "*.pyc", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".coverage", "htmlcov", "**/.env", "**/.env.*", "!**/.env.example", "*.sqlite3", "**/*.key", "**/.npmrc", "node_modules"],
       dockerignoreNeeded: ["pyproject.toml", ...(pm === "uv" ? ["uv.lock"] : pm === "poetry" ? ["poetry.lock"] : pm === "pipenv" ? ["Pipfile", "Pipfile.lock"] : []), ...(reqFile ? [reqFile] : [])].filter((f) => exists(path.join(repo, f))),
       reviewHits: reviewReferences(repo, new Set(), /\bmanage\.py (?:runserver|migrate)\b|\bflask run\b/), healthPath: health,
     };

@@ -6,7 +6,7 @@ import { InstallAnswers, askInstall, installLines, nodeMajorDefault } from "../.
 import { ActionItem, Ctx, MARKER, Stack, StackResult, VERSION, mdCode, mdTable } from "../../core/report";
 import { G, detail, fail, info, line, ok, panel, s, section, warn } from "../../core/ui";
 import {
-  GO_IMAGE, NO_RUNTIME_CONFIG, NginxScan, RUNTIME_IMAGE, askPort, askServerDir, gatherHeaders, planServer, renderServeStages, scanNginx,
+  GO_IMAGE, GO_MIN_VERSION, NO_RUNTIME_CONFIG, NginxScan, RUNTIME_IMAGE, askPort, askServerDir, gatherHeaders, planServer, renderServeStages, scanNginx,
 } from "../shared/static-spa";
 import {
   BUILDER_LABEL, Builder, ClientVar, ReactRouterSettings, ViteSettings, basePath, classify, clientFiles, configFile, deps, envFiles,
@@ -229,7 +229,7 @@ export async function runStaticBuild(ctx: Ctx, kind: StaticKind): Promise<StackR
   section("Runtime image");
   const port = await askPort(P, [existing.port, nginx.listen]);
   const image = await askImage(P, "Runtime base image", RUNTIME_IMAGE);
-  const goImage = await P.ask("Go builder image (Go 1.24+)", GO_IMAGE);
+  const goImage = await P.ask(`Go builder image (Go ${GO_MIN_VERSION}+)`, GO_IMAGE);
   const serverDir = await askServerDir(repo, P);
 
   const buildArgs = env.vars.map((v) => v.name);

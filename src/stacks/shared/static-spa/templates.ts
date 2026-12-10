@@ -3,6 +3,17 @@
 
 export const RUNTIME_IMAGE = "gcr.io/distroless/static-debian13:nonroot";
 export const GO_IMAGE = "golang:1-alpine";
+/**
+ * Oldest Go the server may be compiled with: written as the `go` line of the server's
+ * go.mod. The official golang images set GOTOOLCHAIN=local, so an older compiler (such as
+ * a stale cached `golang:1-alpine`) fails the build rather than linking a standard library
+ * with known vulnerabilities. Raise it when a Go security release fixes something the
+ * server links; https://pkg.go.dev/vuln/ lists them.
+ *   1.27.2: GO-2026-6609 (Range header CPU exhaustion in ServeContent) and other net/http fixes
+ *   1.27.3: GO-2026-6809 / CVE-2026-111943 (crypto/x509 distrusted intermediates)
+ *   1.27.4: GO-2026-6859 (net/http) and the cmd/go cgo fixes GO-2026-6848..6858
+ */
+export const GO_MIN_VERSION = "1.27.4";
 
 export const DEFAULT_HEADERS: [string, string][] = [
   ["X-Frame-Options", "SAMEORIGIN"],

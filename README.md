@@ -205,7 +205,8 @@ Checks included in the report:
 - A hard-coded listen port.
 - A missing health endpoint (with a snippet for your framework).
 - `process.env` variables the app reads.
-- `.npmrc` tokens (with the BuildKit secret alternative).
+- `.npmrc` files: every Node image deletes them in the build stage after install and build, so they are not in the runtime image, but registry tokens in them stay in the build layers and cache (the report shows the BuildKit secret alternative). The Python `.dockerignore` excludes them at any depth.
+- `.env` files: which reach the build context (the recommended `.env` patterns match the repository root only), which a plain Node image deletes after the build (they stay in build-stage layers and the build cache, so pass build-time credentials as [BuildKit secrets](https://docs.docker.com/build/building/secrets/)), and what a Next.js image ships (root `.env.production` in standalone output, anything under `public/`). Injected environment variables do not create a file: if the app loads one itself (`node --env-file`, `process.loadEnvFile`), mount it read-only instead.
 - Code that shells out.
 - Dependencies that need system libraries distroless doesn't have, such as Puppeteer, Playwright and `canvas`.
 
@@ -241,7 +242,7 @@ the image is started, and the running container is probed over a published port.
 Those integration tests assert that the image builds; that the app answers on the
 published port from outside the container; that the process runs as uid `65532`, gid `0`
 (the app reports its own uid/gid); that `sh`, `bash`, `npm`, `pip`, `curl` and `wget` are
-all unrunnable in the runtime image; that Docker reports the container `healthy`; and that
+all unrunnable by name in the runtime image (a Python virtualenv keeps its own `pip`, not on `PATH`); that Docker reports the container `healthy`; and that
 it still works with `--read-only` plus only the writable mounts the report documents.
 
 | Stack | Detection & generation | Unit tested | Container integration tested |
@@ -312,6 +313,8 @@ Defaults, as published by distroless at the time of this release (Debian 13 "tri
 
 Node and Python build stages are Debian trixie on purpose. Native modules compiled on Alpine (musl) crash on the glibc-based runtime.
 
+The static server's `go.mod` requires Go 1.27.4 or newer, the first release with every currently known standard-library security fix it links. The official `golang` images set `GOTOOLCHAIN=local`, so an older compiler, such as a stale cached `golang:1-alpine`, fails the build instead of producing a vulnerable binary. Build with `docker build --pull` so floating tags are refreshed; `--pull` cannot help a Dockerfile pinned to an older Go image or digest, so change that reference. Older release branches no longer qualify even when patched within their branch (`golang:1.26-alpine` fails the build), and a builder image that sets `GOTOOLCHAIN=auto` downloads Go 1.27.4 during the build instead of failing.
+
 Every image is a prompt, so you can point it at a registry mirror. You can also paste a `sha256:` digest to pin it; the report explains how to get the digest and automate updates.
 
 ## After running it
@@ -327,7 +330,7 @@ Open `DISTROLESS-MIGRATION.md`. **Action required** is the ordered to-do list fo
 It also has the build/run/verify commands, a Kubernetes/OpenShift `securityContext` and probes, and every CI file that still mentions nginx or shell tools.
 
 ```bash
-docker build -t myapp:distroless .
+docker build --pull -t myapp:distroless .
 docker run --rm -p 8080:8080 myapp:distroless
 ```
 

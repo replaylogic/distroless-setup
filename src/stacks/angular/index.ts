@@ -10,7 +10,7 @@ import {
   Obj, Reason, Unparsed, Usage, Val, applyRewrites, containsUnparsed, findBootstrapTarget, findConfigLoaders,
   flatJoin, flatten, isEnvModule, isPlainObj, parseEnvironmentFile, planProviderEdit, scanUsages, showValue, tsRelImport,
 } from "./analysis";
-import { GO_IMAGE, RUNTIME_IMAGE, RuntimeConfig, askPort, askServerDir, gatherHeaders, planServer, scanNginx } from "../shared/static-spa";
+import { GO_IMAGE, GO_MIN_VERSION, RUNTIME_IMAGE, RuntimeConfig, askPort, askServerDir, gatherHeaders, planServer, scanNginx } from "../shared/static-spa";
 import { FILE_PREFIX, renderDockerfile, renderTsModel, renderTsService } from "./templates";
 
 const MIN_ANGULAR = 19;
@@ -566,7 +566,7 @@ export const angularStack: Stack = {
     section("Runtime image");
     const port = await askPort(P, [existing.port, nginx.listen]);
     const image = await askImage(P, "Runtime base image", RUNTIME_IMAGE);
-    const goImage = await P.ask("Go builder image (Go 1.24+)", GO_IMAGE);
+    const goImage = await P.ask(`Go builder image (Go ${GO_MIN_VERSION}+)`, GO_IMAGE);
 
     const serverDir = await askServerDir(repo, P);
     plan.write(dockerfile, renderDockerfile({ nodeImage: b.nodeImage, install: b.install, build: b.build, out: b.out, rc, goImage, image, port, serverDir }), "3-stage distroless build");

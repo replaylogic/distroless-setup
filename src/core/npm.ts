@@ -79,7 +79,7 @@ export async function askInstall(repo: string, P: Prompter, existing: ExistingDo
   const list = ans.split(",").map((e) => e.trim()).filter(Boolean);
   for (const e of list) if (!exists(path.join(repo, e.replace(/\/+$/, "")))) warn(`'${e}' does not exist in the repo; the Docker build will fail on that COPY`);
   if (list.some((e) => e.replace(/\/$/, "") === ".npmrc"))
-    warn(".npmrc is copied into the build stage. If it holds auth tokens, use a BuildKit secret mount instead (see the report).");
+    warn(".npmrc is copied into the build stage for the install. It is not copied into the runtime image, but it stays in the build layers and cache: if it holds auth tokens, use a BuildKit secret mount instead (see the report).");
   return { pm, npmPin, install, extras: list };
 }
 

@@ -1,8 +1,8 @@
 /* Node.js services (plain Node/TypeScript, Express, NestJS, Next.js) on distroless/nodejs. */
 import * as path from "path";
 import * as ts from "typescript";
-import { askImage, parseExistingDockerfile, reviewReferences } from "../../core/docker";
-import { exists, isDir, readText, rel, tryJson, validPort, walkFiles } from "../../core/files";
+import { askImage, dockerignoreExcludes, parseExistingDockerfile, reviewReferences } from "../../core/docker";
+import { BACKUP_DIR, exists, isDir, readText, rel, tryJson, validPort, walkFiles } from "../../core/files";
 import { InstallAnswers, askInstall, installLines, nodeMajorDefault } from "../../core/npm";
 import { ActionItem, Ctx, MARKER, Stack, StackResult, VERSION, mdTable } from "../../core/report";
 import { G, fail, info, line, ok, panel, s, section, showDiff, warn } from "../../core/ui";
@@ -10,6 +10,39 @@ import { G, fail, info, line, ok, panel, s, section, showDiff, warn } from "../.
 const SUPPORTED = ["22", "24", "26"]; // distroless nodejs*-debian13
 const DEFAULT_MAJOR = "24";
 const SRC_EXT = /\.(?:[cm]?[jt]sx?)$/;
+
+const code = (xs: string[]) => xs.map((x) => `\`${x}\``).join(", ");
+
+/** Recommended .dockerignore. The .env patterns match the repository root only (Docker semantics). */
+const NODE_DOCKERIGNORE = ["node_modules", "npm-debug.log*", ".git", "coverage", ".next", "dist", ".env", ".env.local", ".env.*.local", "*.pem", "**/*.key"];
+
+/** Env-file templates that hold no values; everything else named .env* may hold secrets. */
+const ENV_TEMPLATE = /^\.env\.(?:example|sample|template)$/;
+/**
+ * Run in the build stage of plain Node images, after the build: the runtime stage copies the
+ * app directory, so this keeps `.env.production` and friends (which .dockerignore leaves in
+ * the context for build tools) out of the image. node_modules is left alone.
+ */
+export const ENV_FILE_CLEANUP =
+  "find . -type f -name '.env*' ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -path './node_modules/*' -print -delete";
+
+/**
+ * Run in the build stage of every Node image (plain and Next.js), after install and build: removes
+ * project .npmrc files, which can hold registry tokens, before the runtime stage copies anything.
+ * Next.js .env handling is unaffected. node_modules is left alone.
+ */
+export const NPMRC_CLEANUP = "find . -type f -name '.npmrc' ! -path './node_modules/*' -print -delete";
+
+/** .npmrc files anywhere in the repo outside node_modules and other skipped dirs. */
+export function npmrcFiles(repo: string): string[] {
+  return [...walkFiles(repo, (f) => path.basename(f) === ".npmrc")].map((f) => rel(repo, f)).filter((f) => !f.startsWith(BACKUP_DIR + "/"));
+}
+
+/** .env files (not templates) anywhere in the repo outside node_modules and other skipped dirs. */
+export function envFiles(repo: string): string[] {
+  return [...walkFiles(repo, (f) => /^\.env/.test(path.basename(f)) && !ENV_TEMPLATE.test(path.basename(f)))]
+    .map((f) => rel(repo, f)).filter((f) => !f.startsWith(BACKUP_DIR + "/"));
+}
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Json = any;
@@ -242,6 +275,14 @@ function renderDockerfile(b: Build): string {
     "COPY . .",
     ...(b.build ? [`RUN ${b.build}`] : []),
     ...(b.mode !== "standalone" ? [`RUN ${b.prune}`] : []),
+    ...(b.mode === "plain" ? [
+      "# .env files stay readable by the build above but are deleted before the runtime stage copies the app.",
+      "# At runtime inject the values as environment variables, or mount the file read-only if the app loads it.",
+      `RUN ${ENV_FILE_CLEANUP}`,
+    ] : []),
+    "# .npmrc may hold registry tokens: the install and build above can use it, then it is deleted so the",
+    "# runtime stage never copies it. It stays in earlier build layers and the cache; prefer a BuildKit secret.",
+    `RUN ${NPMRC_CLEANUP}`,
     "", "",
     "# ---- Stage 2: runtime (distroless: no shell, no package manager) ----",
     `FROM ${b.image}`,
@@ -438,14 +479,44 @@ export const nodeStack: Stack = {
     });
     if (mode === "standalone" || mode === "next-start") notes.push("Next.js writes its cache to `.next/cache` (ISR, image optimisation). With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/app/.next/cache`.");
     if (d["@prisma/client"] && install.pm.pm === "yarn" && !install.pm.berry) notes.push("Yarn 1 re-installs production dependencies with `--ignore-scripts`; check that the generated Prisma client (`node_modules/.prisma`) survives, or run `prisma generate` after it.");
-    if (install.extras.some((e) => e.replace(/\/$/, "") === ".npmrc"))
-      actions.push({ short: "Move .npmrc auth tokens to a BuildKit secret", md: "`.npmrc` is copied into the build stage. If it contains registry tokens, use `RUN --mount=type=secret,id=npmrc,target=/app/.npmrc <install>` and `docker build --secret id=npmrc,src=.npmrc` so tokens never land in a layer." });
+    const npmrc = npmrcFiles(repo);
+    if (npmrc.length)
+      actions.push({ short: "Move .npmrc auth tokens to a BuildKit secret", md: `${code(npmrc)} ${npmrc.length > 1 ? "are" : "is"} available to the install and build, then deleted in the build stage, so ${npmrc.length > 1 ? "they are" : "it is"} not in the final runtime image. ${npmrc.length > 1 ? "They remain" : "It remains"} in earlier build-stage layers, the local build cache and any exported build stage, and a token a build step writes into its output stays there. If it contains registry tokens, use \`RUN --mount=type=secret,id=npmrc,target=/app/.npmrc <install>\` and \`docker build --secret id=npmrc,src=.npmrc\` instead of copying it, so tokens never land in a layer.` });
     if (env.all.length) actions.push({ short: `Set the ${env.all.length} env var(s) the app reads in your deployment`, md: `Set the environment variables the app reads (listed under [Environment variables](#environment-variables)) in your deployment manifests. Keep secrets in a secret store, not in the image.` });
 
     const b: Build = { buildImage, install, build, image, port, mode, entry, copy, health, prune, hasPublic: isDir(path.join(repo, "public")), nextConfig: nextConfigRel };
     plan.write(dockerfile, renderDockerfile(b), "2-stage distroless build");
 
-    const envNotes = exists(path.join(repo, ".env")) || exists(path.join(repo, ".env.local")) ? ["`.env` / `.env.local` are excluded from the build context by `.dockerignore`, so local secrets never end up in the image."] : [];
+    // Which .env files reach the build context, judged against the user's .dockerignore plus
+    // the recommended entries (appended when accepted). Docker anchors patterns at the context
+    // root, so `.env.local` does not cover `config/.env.local`; dockerignoreExcludes models that.
+    const dotenv = envFiles(repo);
+    const ignoreLines = [...(exists(path.join(repo, ".dockerignore")) ? readText(path.join(repo, ".dockerignore")).split(/\r?\n/) : []), ...NODE_DOCKERIGNORE];
+    const ignored = dotenv.filter((f) => dockerignoreExcludes(f, ignoreLines));
+    const inContext = dotenv.filter((f) => !ignored.includes(f));
+    const are = (xs: string[]) => (xs.length > 1 ? "are" : "is");
+    const envNotes: string[] = [];
+    if (ignored.length)
+      envNotes.push(`${code(ignored)} should stay out of the build context with the recommended \`.dockerignore\` entries. \`.env\`, \`.env.local\` and \`.env.*.local\` match the repository root only, and an edited \`.dockerignore\` (a \`!\` negation, a removed line) changes that, so check it if you customise it.`);
+    const buildkit = "If the build itself needs a credential, pass it as a [BuildKit secret mount](https://docs.docker.com/build/building/secrets/) instead of a file in the build context; that keeps it out of build layers and the cache, though not out of anything the build writes it into.";
+    const layers = `Deleting a file in a later build step keeps it out of the runtime image, not out of earlier build-stage layers, the local build cache or an exported build stage, and a value a build step compiles into its output stays in that output. ${buildkit}`;
+    const runtimeFile = "If the app needs these values at runtime: (1) preferably inject them as environment variables (`docker run -e` or `--env-file` on the host, Kubernetes `env`/`envFrom` from a Secret) and let the app read `process.env` without requiring the file. Injected variables do not create a file: `node --env-file=<file>` and `process.loadEnvFile(<file>)` still fail when it is missing. (2) If the app must read a file, mount it read-only at the path it expects, e.g. `docker run -v \"$PWD/.env.production:/app/.env.production:ro\"` or a Kubernetes Secret volume.";
+    if (inContext.length && mode === "plain") {
+      envNotes.push(`${code(inContext)} ${are(inContext)} in the build context, so the build can read ${inContext.length > 1 ? "them" : "it"}, and ${are(inContext)} deleted before the runtime stage copies the app: ${inContext.length > 1 ? "they are" : "it is"} **not in the final image**. ${layers}`, runtimeFile);
+      actions.push({ short: `${inContext.length} .env file(s) are deleted from the image; provide them at runtime`, md: `${code(inContext)} ${are(inContext)} not in the runtime image. Inject the values as environment variables, and make sure the app does not require the file (\`node --env-file\` and \`process.loadEnvFile\` fail without it), or mount the file read-only at its path. See [Environment variables](#environment-variables).` });
+    } else if (inContext.length) {
+      // Next.js: build tools read these, so nothing is deleted. Say exactly what ships.
+      const pub = b.hasPublic ? inContext.filter((f) => f.startsWith("public/")) : [];
+      const root = inContext.filter((f) => !f.includes("/"));
+      const standaloneEnv = mode === "standalone" ? root.filter((f) => [".env", ".env.local", ".env.production", ".env.production.local"].includes(f)) : [];
+      const notCopied = inContext.filter((f) => !pub.includes(f) && !standaloneEnv.includes(f));
+      envNotes.push(`${code(inContext)} ${are(inContext)} in the build context because \`next build\` reads them (Next.js convention: commit only non-secret defaults to \`.env\`/\`.env.production\`, keep secrets in \`.env*.local\` or runtime environment variables).`);
+      if (standaloneEnv.length) envNotes.push(`${code(standaloneEnv)}: Next.js copies ${standaloneEnv.length > 1 ? "these" : "this"} into \`.next/standalone\` and loads ${standaloneEnv.length > 1 ? "them" : "it"} at runtime, so ${standaloneEnv.length > 1 ? "they are" : "it is"} **in the image**.`);
+      if (pub.length) envNotes.push(`${code(pub)}: copied with \`public/\` into the image as ${pub.length > 1 ? "static assets" : "a static asset"}. Next.js serves \`public/\` to anyone (dot-files were refused in testing, but do not rely on that): **never put credentials or sensitive configuration under \`public/\`**.`);
+      if (notCopied.length) envNotes.push(`${code(notCopied)}: not copied into the runtime image directly${mode === "next-start" ? " (it gets `.next`, `node_modules`, `package.json`, `public` and the Next.js config), so `next start` does not load them at runtime" : " (the standalone output contains only traced files and root env files)"}.`);
+      envNotes.push(`Either way, values a build reads can end up in its output: \`NEXT_PUBLIC_*\` is inlined into client JavaScript, and env values used while pre-rendering pages are written into \`.next\`, which is in the image. Files in the build context also stay in build-stage layers and the local build cache. ${buildkit}`);
+      actions.push({ short: `Keep secrets out of ${inContext.join(", ")}`, md: `${code(inContext)} ${are(inContext)} read by \`next build\`${standaloneEnv.length ? `; ${code(standaloneEnv)} ship${standaloneEnv.length > 1 ? "" : "s"} in the standalone output` : ""}${pub.length ? `; ${code(pub)} ship${pub.length > 1 ? "" : "s"} as public assets` : ""}. Keep only non-secret values there. See [Environment variables](#environment-variables).` });
+    }
     const sections = [
       ["## Runtime", "",
         mdTable(["", ""], [
@@ -482,7 +553,7 @@ export const nodeStack: Stack = {
       verify: [],
       // Node itself writes nothing; Next.js keeps its ISR/image cache under .next/cache.
       writablePaths: mode === "plain" ? ["/tmp"] : ["/tmp", "/app/.next/cache"],
-      dockerignoreRecommended: ["node_modules", "npm-debug.log*", ".git", "coverage", ".next", "dist", ".env", ".env.local", ".env.*.local", "*.pem"],
+      dockerignoreRecommended: NODE_DOCKERIGNORE,
       dockerignoreNeeded: ["package.json", ...(install.pm.lock ? [install.pm.lock] : []), ...install.extras.map((e) => e.replace(/\/+$/, ""))],
       reviewHits, healthPath: health,
     };

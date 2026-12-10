@@ -39,7 +39,8 @@ We aim to acknowledge reports within 5 business days.
   [GoogleContainerTools/distroless](https://github.com/GoogleContainerTools/distroless/security).
 - Vulnerabilities in your own application code that the tool migrates unchanged.
 - CVEs in a pinned build-stage image (e.g. `node:<major>-trixie-slim`) — these move as
-  upstream publishes patched tags; re-running the tool or rebuilding picks up newer digests.
+  upstream publishes patched tags; rebuilding with `docker build --pull` picks up newer digests
+  (a plain `docker build` reuses whatever copy of the tag is already cached locally).
 
 ## Disclosure
 
